@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Weather Agent: Open-Meteo -> Groq LLM -> table-based Gmail briefing.
+"""Weather Agent: Open-Meteo + Groq LLM + RSS news -> table-based Gmail briefing.
 
 Setup:  pip install requests
 Secrets (env variables, or the app asks you):
@@ -8,15 +8,18 @@ Secrets (env variables, or the app asks you):
 import getpass
 import json
 import os
+import re
 import smtplib
 import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import formataddr
-from html import escape
+from email.utils import formataddr, parsedate_to_datetime
+from html import escape, unescape
 
 import requests
-
+import feedparser
 # ---------------- SETTINGS (edit here) ----------------
 LATITUDE = 11.0018
 LONGITUDE = 76.9947
@@ -40,6 +43,34 @@ GUIDE_KEYS = [("summary", "Summary"), ("umbrella", "Umbrella"), ("car", "Car"),
               ("clothing", "Clothing"), ("health", "Health"),
               ("best_time", "Best time to go out")]
 CONFIG = {}
+
+# News comes from free public RSS feeds (no API key). Add or remove feeds here.
+NEWS_COUNT = 2
+NEWS_MAX_AGE_HOURS = 36
+INDIAN_FEEDS = [
+    ("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
+    ("The Hindu", "https://www.thehindu.com/business/feeder/default.rss"),
+    ("The Hindu", "https://www.thehindu.com/sci-tech/feeder/default.rss"),
+    ("The Hindu", "https://www.thehindu.com/education/feeder/default.rss"),
+    ("The Hindu", "https://www.thehindu.com/sport/feeder/default.rss"),
+    ("Indian Express", "https://indianexpress.com/section/india/feed/"),
+    ("NDTV", "https://feeds.feedburner.com/ndtvnews-india-news"),
+    ("BBC News India", "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml"),
+]
+INTERNATIONAL_FEEDS = [
+    ("BBC News", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+    ("BBC News", "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"),
+    ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
+    ("The Guardian", "https://www.theguardian.com/world/rss"),
+    ("NPR", "https://feeds.npr.org/1004/rss.xml"),
+    ("DW", "https://rss.dw.com/rdf/rss-en-world"),
+]
+# Skip opinion pieces, live blogs, videos and similar non-news links
+SKIP_LINKS = ("/opinion", "/commentisfree", "/editorial", "/live", "/video", "/videos",
+              "/gallery", "/photos", "horoscope", "/podcast")
+STOP_WORDS = set("the a an of to in on for and or is are was were be as at by with from "
+                 "after over says say said new his her its their this that will has have "
+                 "india indian world news".split())
 
 
 def now():
@@ -214,6 +245,143 @@ def get_guidance(weather):
     return rule_based(weather), "built-in rules"
 
 
+# ---------------- NEWS (RSS) ----------------
+def clean_text(text, limit=None):
+    text = unescape(re.sub(r"<[^>]+>", " ", unescape(text or "")))
+    text = " ".join(text.split())
+    if limit and len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0] + "..."
+    return text
+
+
+def parse_date(text):
+    if not text:
+        return None
+    try:
+        date = parsedate_to_datetime(text)                    # RSS format
+    except (TypeError, ValueError):
+        try:
+            date = datetime.fromisoformat(text.replace("Z", "+00:00"))  # ISO format
+        except ValueError:
+            return None
+    return date if date.tzinfo else date.replace(tzinfo=timezone.utc)
+
+
+def read_feed(source, url):
+    """Fetch and parse RSS or Atom news feeds."""
+    try:
+        response = requests.get(
+            url,
+            timeout=20,
+            headers={"User-Agent": "Mozilla/5.0 WeatherAgent/1.0"}
+        )
+        response.raise_for_status()
+        feed = feedparser.parse(response.content)
+
+    except Exception as error:
+        log(f"{source} feed error: {error}")
+        return []
+
+    articles = []
+    oldest = datetime.now(timezone.utc) - timedelta(hours=72)
+
+    for entry in feed.entries:
+        try:
+            title = clean_text(entry.get("title", ""))
+            summary = clean_text(
+                entry.get("summary", entry.get("description", "")),
+                300
+            )
+            link = entry.get("link", "")
+
+            published = (
+                entry.get("published_parsed")
+                or entry.get("updated_parsed")
+            )
+
+            if published:
+                date = datetime(*published[:6], tzinfo=timezone.utc)
+            else:
+                date = parse_date(
+                    entry.get("published") or entry.get("updated")
+                )
+
+            if not title or not link.startswith(("http://", "https://")):
+                continue
+
+            if date is None or date < oldest:
+                continue
+
+            if not summary:
+                summary = "Open the article to read the full report."
+
+            articles.append({
+                "title": title,
+                "summary": summary,
+                "link": link,
+                "date": date,
+                "source": source
+            })
+
+        except (TypeError, ValueError, KeyError) as error:
+            log(f"{source}: skipped an article: {error}")
+
+    log(f"{source}: {len(articles)} recent articles found")
+    return articles
+
+
+def keywords(title):
+    return {w for w in re.findall(r"[a-z0-9]+", title.lower())
+            if len(w) > 2 and w not in STOP_WORDS}
+
+
+def similar(a, b):
+    x, y = keywords(a["title"]), keywords(b["title"])
+    shared = len(x & y)
+    return a["link"] == b["link"] or (shared >= 3 and shared / min(len(x), len(y)) >= 0.4)
+
+
+def top_news(feeds):
+    """Rank by how many publishers cover a story, then by freshness."""
+    with ThreadPoolExecutor(max_workers=len(feeds)) as pool:
+        results = pool.map(lambda feed: read_feed(*feed), feeds)
+        articles = [article for result in results for article in result]
+
+    def score(article):
+        publishers = {other["source"] for other in articles if similar(article, other)}
+        return len(publishers), article["date"]
+
+    ranked = sorted(articles, key=score, reverse=True)
+    chosen = []
+    # First pass: different publishers. Second pass: fill from any publisher.
+    for different_source in (True, False):
+        for article in ranked:
+            if len(chosen) == NEWS_COUNT:
+                return chosen
+            if any(similar(article, c) for c in chosen):
+                continue
+            if different_source and any(article["source"] == c["source"] for c in chosen):
+                continue
+            chosen.append(article)
+    return chosen
+
+
+def safe_news(feeds, label):
+    try:
+        return top_news(feeds)
+    except Exception as error:     # news must never stop the weather report
+        log(f"{label} news failed: {error}")
+        return []
+
+
+def fetch_indian_news():
+    return safe_news(INDIAN_FEEDS, "Indian")
+
+
+def fetch_international_news():
+    return safe_news(INTERNATIONAL_FEEDS, "International")
+
+
 # ---------------- MAIL TEMPLATE ----------------
 CELL = "border:1px solid #d9dde1;padding:6px 8px;vertical-align:top;"
 SHADE = "background:#f4f5f6;font-weight:bold;"
@@ -236,7 +404,25 @@ def table(title, rows, header=None, label_width="30%"):
     return out + "</table>"
 
 
-def build_html(weather, guide, model):
+def news_section(title, articles):
+    out = f'<h3 style="font-size:14px;color:#4a5560;margin:22px 0 6px;">{title}</h3>'
+    for number, item in enumerate(articles, 1):
+        published = item["date"].astimezone(IST)
+        out += (
+            '<div style="border:1px solid #d9dde1;padding:10px;margin-bottom:8px;">'
+            f'<div style="font-size:13px;font-weight:bold;">{number}. {escape(item["title"])}</div>'
+            f'<div style="font-size:12px;margin:6px 0;">{escape(item["summary"])}</div>'
+            f'<div style="font-size:11px;color:#66707a;">Source: {escape(item["source"])} | '
+            f'Published: {published:%d %b %Y, %H:%M} IST</div>'
+            f'<a href="{escape(item["link"])}" style="font-size:12px;color:#1a5fb4;">'
+            'Read Full Article</a></div>')
+    if len(articles) < NEWS_COUNT:
+        out += (f'<div style="font-size:12px;color:#66707a;">Only {len(articles)} of '
+                f'{NEWS_COUNT} recent headlines could be fetched this time.</div>')
+    return out
+
+
+def build_html(weather, guide, model, indian, international, news_time):
     precautions = [(i, text) for i, text in enumerate(guide["precautions"][:5], 1)]
     return (
         '<div style="max-width:640px;margin:auto;padding:12px;background:#ffffff;'
@@ -245,12 +431,16 @@ def build_html(weather, guide, model):
         f'<div style="font-size:12px;color:#66707a;">{escape(PLACE_NAME)} '
         f'({LATITUDE}, {LONGITUDE})<br>Observed {weather["observed"]} | '
         f'Generated {now():%Y-%m-%d %H:%M:%S} IST</div>'
-        + table("CURRENT CONDITIONS", weather["current"])
-        + table("TODAY", weather["today"])
-        + table("NEXT 12 HOURS", weather["hours"],
+        + table("CURRENT WEATHER CONDITIONS", weather["current"])
+        + table("TODAY'S WEATHER FORECAST", weather["today"])
+        + table("NEXT 12 HOURS FORECAST", weather["hours"],
                 ["Time", "Condition", "Temp", "Rain chance", "Rain", "Wind", "Visibility"])
-        + table("TRAVEL GUIDANCE", [(label, guide[key]) for key, label in GUIDE_KEYS])
+        + table("AI WEATHER GUIDANCE", [(label, guide[key]) for key, label in GUIDE_KEYS])
         + table("PRECAUTIONS", precautions, label_width="8%")
+        + news_section("TOP 2 INDIAN NEWS HEADLINES", indian)
+        + news_section("TOP 2 INTERNATIONAL NEWS HEADLINES", international)
+        + f'<p style="font-size:11px;color:#7a838c;">News last updated: '
+          f'{news_time:%d %b %Y, %H:%M:%S} IST</p>'
         + '<p style="font-size:11px;color:#7a838c;">Data source: Open-Meteo. '
           f'Guidance generated by {escape(model)}. This is an automated message.</p></div>')
 
@@ -260,7 +450,11 @@ def prepare():
     weather = fetch_weather()
     log("Requesting guidance from Groq...")
     guide, model = get_guidance(weather)
-    return build_html(weather, guide, model)
+    log("Fetching latest news...")
+    indian = fetch_indian_news()
+    international = fetch_international_news()
+    log(f"News fetched: {len(indian)} Indian, {len(international)} international")
+    return build_html(weather, guide, model, indian, international, now())
 
 
 # ---------------- MAIL ----------------
@@ -276,11 +470,11 @@ def mail_details():
 def send_mail(html):
     sender, password, receivers = mail_details()
     message = EmailMessage()
-    message["Subject"] = f"Weather Briefing | {PLACE_NAME} | {now():%d %b %Y, %H:%M}"
+    message["Subject"] = f"Weather & News Briefing | {PLACE_NAME} | {now():%d %b %Y, %H:%M}"
     message["From"] = formataddr(("Weather Agent", sender))
     # Several receivers are kept hidden from each other (Bcc)
     message["To"] = receivers[0] if len(receivers) == 1 else sender
-    message.set_content("Please view this weather briefing in an HTML mail client.")
+    message.set_content("Please view this weather and news briefing in an HTML mail client.")
     message.add_alternative(html, subtype="html")
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
         smtp.login(sender, password)
